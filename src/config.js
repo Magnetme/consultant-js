@@ -1,74 +1,19 @@
 import fetch from 'node-fetch';
-import props from './properties';
-import fetchIdentifier from './identifier';
+import props, {resolveConsulHost} from './properties';
+import {resolveIdentifier, applyAgentDefaults} from './identifier';
+import ConsultantError from './consultant-error';
 import {parseKey, keyApplies} from './key-parser';
 import atob from 'atob';
 import encodePathSegment from './path-segment';
 
-const configUpdater = (consulHost, prefix, service, keyPath, callback) => {
-	let consulIndex;
-	let timeoutId;
-	let shutdown = false;
-	const self = {
-		async poll() {
-			let timeout = 500;
-			try {
-				let uri = `${consulHost}/v1/kv/${keyPath}/?recurse=true`;
-				if (consulIndex) {
-					uri += `&index=${consulIndex}`;
-				}
-				const response = await fetch(uri, {
-					headers : {
-						'accept' : 'application/json',
-						'content-type' : 'application/json',
-						'user-agent' : props.userAgent
-					},
-				});
+const pollInterval = 500;
 
-				consulIndex = response.headers['x-consul-index'];
-				if (response.status === 404) {
-					response.body.resume();
-					timeout = 5000;
-					const prefixText = prefix ? ` with prefix '${prefix}'` : '';
-					console.warn(`'${service.name}'${prefixText} cannot be found in Consul`);
-					return;
-				}
-				if (response.status !== 200) {
-					response.body.resume();
-					timeout = 60000;
-					console.warn(`Error retrieving data from Consul: HTTP ${response.status}`);
-					return;
-				}
-				const json = await response.json();
-				if (shutdown) {
-					return;
-				}
-				const properties = parseBody(json, prefix, service);
-				if (callback) {
-					callback(properties);
-				}
-			}
-			catch (e) {
-				timeout = 5000;
-				const reason = e && e.type === 'invalid-json' ? 'invalid JSON' : 'request or configuration processing failed';
-				console.warn(`Error retrieving data from Consul: ${reason}`);
-			}
-			finally {
-				if (!shutdown) {
-					timeoutId = setTimeout(self.poll, timeout);
-				}
-			}
-		},
-		stop() {
-			shutdown = true;
-			if (timeoutId) {
-				clearTimeout(timeoutId);
-			}
-		}
-	};
-
-	return self;
-};
+class ConfigurationError extends ConsultantError {
+	constructor(reason = 'request or configuration processing failed', status) {
+		super(`Error retrieving data from Consul: ${reason}`);
+		this.status = status;
+	}
+}
 
 // Define data properties so a Consul key never invokes an inherited setter.
 function copyProperties(target, source) {
@@ -114,22 +59,81 @@ const updateConfig = (properties, newConfig, callbacks) => {
 	}
 };
 
-export default async function initializeConfiguration({consulHost, service, prefix}) {
-	const callbacks = new Set();
-
-	consulHost = consulHost || process.env.CONSUL_HOST || props.defaultHost;
-
+export function configurationPath(name, prefix) {
 	const prefixUri = prefix ? `${prefix.split('/').map(encodePathSegment).join('/')}/` : '';
-	const keyPath = `${prefixUri}${encodePathSegment(service.name || process.env.SERVICE_NAME)}`;
-	const identifier = await fetchIdentifier(service, consulHost);
+	return `${prefixUri}${encodePathSegment(name)}`;
+}
 
-	let liveProperties = {};
+export default async function config({consulHost, service, prefix}) {
+	consulHost = resolveConsulHost(consulHost);
+	// Reject invalid paths before contacting the agent.
+	const identity = resolveIdentifier(service);
+	const keyPath = configurationPath(identity.name, prefix);
+	const identifier = await applyAgentDefaults(identity, consulHost);
+	return loadConfiguration({identifier, consulHost, prefix, keyPath});
+}
 
-	const updater = configUpdater(consulHost, prefix, identifier, keyPath, (newProperties) => {
-		updateConfig(liveProperties, newProperties, callbacks);
-	});
+export async function loadConfiguration({identifier, consulHost, prefix, keyPath}) {
+	const callbacks = new Set();
+	let consulIndex;
+	let shutdown = false;
 
-	await updater.poll();
+	async function readProperties() {
+		let uri = `${consulHost}/v1/kv/${keyPath}/?recurse=true`;
+		if (consulIndex) {
+			uri += `&index=${consulIndex}`;
+		}
+
+		let response;
+		try {
+			response = await fetch(uri, {
+				headers : {
+					'accept' : 'application/json',
+					'content-type' : 'application/json',
+					'user-agent' : props.userAgent
+				}
+			});
+			consulIndex = response.headers['x-consul-index'];
+			if (response.status === 200) {
+				return parseBody(await response.json(), prefix, identifier);
+			}
+		}
+		catch (error) {
+			// Fetch and parsing errors can contain credentials or configuration values.
+			throw new ConfigurationError(error.type === 'invalid-json' ? 'invalid JSON' : undefined);
+		}
+
+		response.body.resume();
+		throw new ConfigurationError(`HTTP ${response.status}`, response.status);
+	}
+
+	async function poll() {
+		let delay = pollInterval;
+		try {
+			const properties = await readProperties();
+			if (!shutdown) {
+				updateConfig(liveProperties, properties, callbacks);
+			}
+		}
+		catch (error) {
+			// A subscriber can throw an error containing configuration values.
+			const failure = error instanceof ConfigurationError ? error : new ConfigurationError();
+			delay = failure.status && failure.status !== 404 ? 60000 : 5000;
+			if (failure.status === 404) {
+				const prefixText = prefix ? ` with prefix '${prefix}'` : '';
+				console.warn(`'${identifier.name}'${prefixText} cannot be found in Consul`);
+			}
+			else {
+				console.warn(failure.message);
+			}
+		}
+		if (!shutdown) {
+			timeoutId = setTimeout(poll, delay);
+		}
+	}
+
+	const liveProperties = await readProperties();
+	let timeoutId = setTimeout(poll, pollInterval);
 
 	return {
 		getProperties() {
@@ -142,7 +146,8 @@ export default async function initializeConfiguration({consulHost, service, pref
 			callbacks.delete(callback);
 		},
 		stop() {
-			updater.stop();
+			shutdown = true;
+			clearTimeout(timeoutId);
 		}
 	};
 }

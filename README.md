@@ -13,11 +13,45 @@ npm install @magnet.me/consultant
 Consultant is a Node library which allows your service to retrieve its configuration from Consul's Key/Value store as well as registering services. In addition to this, Consultant subscribes to any changes relevant to your service.
 
 ## How to use Consultant?
-Consultant consists of two separate functions, `service` and `config` which allow you to set up respectively the service registration and Key/Value configuration.
+Use `initialize()` when you need configuration before your service is ready to receive traffic. You can also use `service()` to register immediately or `config()` to load and watch configuration independently.
 
-Both `service` and `config` require a single object parameter containing at least one `service` field, which acts as the service's identity. Using this identity the correct configuration can be fetched from Consul's Key/Value store. You must at the very least specify the service's name. You can also optionally specify the name of the data center where the service is running, the hostname of the machine the service is running on, and instance name to describe the role of this particular instance.
+### Register once the server is listening
+`initialize()` resolves the service identity once and waits for the first configuration poll. It doesn't register anything with Consul. The same host and instance ID are used to match configuration keys and register the service, even when Consultant generates the ID.
 
-Alternatively you can also define this identity through environment variables:
+Both `initialize()` and `config()` wait for the first configuration load to succeed before starting the polling timer. They reject if the request fails, the configuration path is missing or the response can't be parsed. A successful response with no matching keys is valid. If a later poll fails, Consultant keeps the last known configuration and retries.
+
+```javascript
+import {once} from 'node:events';
+import {initialize} from '@magnet.me/consultant';
+
+const {identifier, config, registerService} = await initialize({
+    service: {name: 'email-templater-v4'},
+    prefix: 'config'
+});
+
+let registration;
+try {
+    await startKafkaLogging(identifier, config.getProperties());
+    await loadTranslations();
+    server.listen(9094);
+    await once(server, 'listening');
+    registration = await registerService({
+        port: server.address().port,
+        healthCheckPath: '/_health'
+    });
+    await waitForShutdown();
+} finally {
+    config.stop();
+    await registration?.deregister();
+}
+```
+
+Call `config.stop()` even if startup fails before registration. After registration, `deregister()` removes the service and its health check. The application handles its own server and logging cleanup.
+
+The health check runs every 10 seconds by default. Set `healthCheckInterval` in seconds to change it, or omit `healthCheckPath` to skip the check.
+
+### Service identity
+Set `service.name` and optionally `service.dataCenter`, `service.host` and `service.instance`. Explicit values take precedence over environment variables. With `initialize()`, you can omit `service` if you set `SERVICE_NAME`.
 
 | Environment variable | Corresponds to | Required |
 |:---------------------|:---------------|:---------|
