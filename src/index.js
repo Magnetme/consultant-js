@@ -1,8 +1,15 @@
+import initialize from './initialize';
 import service from './service';
 import config from './config';
 import health from './health';
 
 export {
+	/**
+	 * Load configuration now and register with the same identity once the server is listening.
+	 * @param {Object} options - Service identity, Consul address and configuration prefix
+	 * @return {Promise} The resolved identifier, live config and registerService function
+	 */
+	initialize,
 	/**
 	 * Registers a service with Consul
 	 * @function

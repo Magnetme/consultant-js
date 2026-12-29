@@ -22,10 +22,14 @@ declare module "@magnet.me/consultant" {
 		deregister: () => Promise<void>;
 	}
 
-	interface ConfigArguments {
+	interface InitializeArguments {
 		consulHost?: string;
-		service: ServiceIdentifier;
+		service?: Partial<ServiceIdentifier>;
 		prefix?: string;
+	}
+
+	interface ConfigArguments extends InitializeArguments {
+		service: ServiceIdentifier;
 	}
 
 	interface Config {
@@ -35,6 +39,22 @@ declare module "@magnet.me/consultant" {
 		stop(): void;
 	}
 
+	interface RegistrationOptions {
+		port: number;
+		healthCheckPath?: string;
+		healthCheckInterval?: number;
+	}
+
+	interface Consultant {
+		identifier: Readonly<ServiceIdentifier>;
+		config: Config;
+		registerService(options: RegistrationOptions): Promise<{
+			identifier: Readonly<ServiceIdentifier>;
+			deregister: Service['deregister'];
+		}>;
+	}
+
+	function initialize(args?: InitializeArguments): Promise<Consultant>;
 	function service(args: ServiceArguments): Promise<Service>;
 	function config(args: ConfigArguments): Promise<Config>;
 }

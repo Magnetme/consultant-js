@@ -33,7 +33,7 @@ async function loadConfig(test, consulHost) {
 	return configuration;
 }
 
-describe('configuration warning confidentiality', () => {
+describe('configuration error and warning confidentiality', () => {
 	for (const status of [403, 404, 500]) {
 		it(`closes a streaming HTTP ${status} response without logging its body`, async test => {
 			const warnings = [];
@@ -57,15 +57,14 @@ describe('configuration warning confidentiality', () => {
 				};
 				writeChunks();
 			});
-			const configuration = await loadConfig(test, fixture.consulHost);
-			configuration.stop();
+			await assert.rejects(loadConfig(test, fixture.consulHost), {
+				name : 'ConsultantError', message : new RegExp(`Consul.*${status}`)
+			});
 			let timeout;
 			const deadline = new Promise(resolve => { timeout = setTimeout(() => resolve(false), 1000); });
 			test.after(() => clearTimeout(timeout));
 			assert.equal(await Promise.race([responseClosed, deadline]), true, 'rejected response connection should close');
-			assert.deepEqual(configuration.getProperties(), {});
-			assert.equal(warnings.length, 1);
-			assert.doesNotMatch(warnings[0], /synthetic-upstream-password-06/);
+			assert.deepEqual(warnings, []);
 		});
 	}
 
@@ -77,17 +76,17 @@ describe('configuration warning confidentiality', () => {
 				response.writeHead(status);
 				response.end('synthetic-upstream-password-06');
 			});
-			const configuration = await loadConfig(test, fixture.consulHost);
-			assert.deepEqual(fixture.requests, ['/v1/agent/self', '/v1/kv/api/?recurse=true']);
-			assert.deepEqual(configuration.getProperties(), {});
-			assert.equal(warnings.length, 1);
-			assert.match(warnings[0], new RegExp(`Consul.*${status}`));
-			assert.doesNotMatch(warnings[0], /synthetic-upstream-password-06/);
+			await assert.rejects(loadConfig(test, fixture.consulHost), error => {
+				assert.match(error.message, new RegExp(`Consul.*${status}`));
+				assert.doesNotMatch(error.message, /synthetic-upstream-password-06/);
+				return true;
+			});
+			assert.deepEqual(warnings, []);
 		});
 	}
 
 	for (const failure of ['invalid JSON', 'connection reset']) {
-		it(`does not log URL credentials when polling encounters ${failure}`, async test => {
+		it(`keeps URL credentials out of errors and logs on ${failure}`, async test => {
 			const warnings = [];
 			test.mock.method(console, 'warn', (...args) => warnings.push(args.join(' ')));
 			const fixture = await startConsul(test, (request, response) => {
@@ -98,12 +97,13 @@ describe('configuration warning confidentiality', () => {
 				response.end('{synthetic-private-config-06');
 			});
 			const consulHost = fixture.consulHost.replace('http://', 'http://synthetic-user-06:synthetic-url-password-06@');
-			const configuration = await loadConfig(test, consulHost);
+			await assert.rejects(loadConfig(test, consulHost), error => {
+				assert.match(error.message, /Consul/);
+				assert.doesNotMatch(error.message, /synthetic-user-06|synthetic-url-password-06|synthetic-private-config-06/);
+				return true;
+			});
 			assert.deepEqual(fixture.requests, ['/v1/agent/self', '/v1/kv/api/?recurse=true']);
-			assert.deepEqual(configuration.getProperties(), {});
-			assert.equal(warnings.length, 1);
-			assert.match(warnings[0], /Consul/);
-			assert.doesNotMatch(warnings[0], /synthetic-user-06|synthetic-url-password-06|synthetic-private-config-06/);
+			assert.deepEqual(warnings, []);
 		});
 	}
 
